@@ -1,0 +1,143 @@
+---
+title: "15_attack"
+author: "Samuele Antonello 162640"
+date: "2026-12-16"
+output:
+  prettydoc::html_pretty:
+    theme: architect
+    highlight: github
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+# Coesione e resilienza della rete di Madrid
+
+Lavoriamo sulla rete delle persone sospettate di aver partecipato agli attentati ai treni di Madrid dell'11 marzo 2004. Carichiamo i pacchetti e i dati:
+
+```{r}
+library(tidyverse)
+library(igraph)
+library(ggraph)
+
+nodes = read.csv("names.csv")
+edges = read.csv("edges.csv")
+# nel file le lettere accentate di un nome sono salvate come "?"
+nodes$name[nodes$name == "Jos? Emilio Su?rez"] = "José Emilio Suárez"
+
+g = graph_from_data_frame(
+  edges,
+  directed = FALSE,
+  vertices = data.frame(id = seq_len(nrow(nodes)), label = nodes$name)
+)
+V(g)$name = V(g)$label
+
+components(g)$csize
+```
+
+C'è una componente gigante di 64 persone e 6 persone isolate. Lavoriamo sulla componente gigante e togliamo i pesi degli archi, altrimenti `betweenness` e `closeness` li leggerebbero come distanze:
+
+```{r}
+h = induced_subgraph(g, which(components(g)$membership == which.max(components(g)$csize)))
+h = delete_edge_attr(h, "weight")
+```
+
+# Punto 1: i gruppi coesi
+
+Una **k-componente** è un gruppo in cui ogni coppia di persone è collegata da almeno $k$ cammini indipendenti: per separarlo bisogna rimuovere almeno $k$ persone.
+
+```{r}
+vertex_connectivity(h)
+
+b = cohesive_blocks(h)
+cohesion(b)
+
+# gruppi con coesione massima
+top = which(cohesion(b) == max(cohesion(b)))
+lapply(blocks(b)[top], \(x) x$name)
+```
+
+La rete nel suo insieme ha coesione 1, basta quindi togliere una persona per sconnetterla. I gruppi più coesi sono due gruppi **10-connessi** di 11 persone ciascuno, che hanno in comune **Jamal Zougam** e **Mohamed Chaoui**.
+
+Fuori dal nucleo c'è un altro gruppo molto coeso, il blocco con $k = 5$ che non è contenuto nei gruppi precedenti:
+
+```{r}
+C = blocks(b)[[which(cohesion(b) == 5 & parent(b) == 1)]]$name
+C
+```
+
+È il gruppo di José Emilio Suárez, unito al suo interno ma collegato al resto della rete solo attraverso Semaan Gaby Eid e Suárez.
+
+Evidenziamo i tre gruppi nel grafo:
+
+```{r, fig.width=12, fig.height=9}
+A = blocks(b)[[top[1]]]$name
+B = blocks(b)[[top[2]]]$name
+
+V(h)$gruppo = case_when(
+  V(h)$name %in% A & V(h)$name %in% B ~ "entrambi",
+  V(h)$name %in% A ~ "gruppo A",
+  V(h)$name %in% B ~ "gruppo B",
+  V(h)$name %in% C ~ "gruppo C",
+  .default = "altri"
+)
+
+set.seed(123)
+ggraph(h, layout = "fr") +
+  geom_edge_link(colour = "grey70", alpha = 0.5) +
+  geom_node_point(aes(colour = gruppo), size = 4) +
+  geom_node_text(aes(label = name), size = 3, repel = TRUE, max.overlaps = 20) +
+  scale_colour_manual(
+    values = c("gruppo A" = "firebrick", "gruppo B" = "steelblue",
+               "entrambi" = "purple", "gruppo C" = "forestgreen", "altri" = "grey60"),
+    name = NULL
+  ) +
+  theme_graph(base_family = "sans")
+```
+
+# Punto 2: rimozione dei nodi
+
+Rimuoviamo un nodo alla volta e misuriamo la dimensione della componente gigante, con la funzione vista a lezione:
+
+```{r}
+percolate = function(g, size, d) {
+  giant = vector()
+  c = components(g)
+  giant[1] = max(c$csize)
+  names(d) = 1:length(d)
+  d = sort(d, decreasing=TRUE)
+  vital = as.integer(names(d[1:size]))
+  for (i in 1:size) {
+    c = components(delete_vertices(g, vital[1:i]))
+    giant[i+1] = max(c$csize)
+  }
+  return(giant)
+}
+```
+
+Confrontiamo la rimozione casuale con quella che parte dai nodi più centrali:
+
+```{r, fig.width=9, fig.height=6}
+size = vcount(h) / 2
+
+set.seed(123)
+rand = percolate(h, size, d = sample(vcount(h)))
+deg = percolate(h, size, d = degree(h))
+pr = percolate(h, size, d = page_rank(h)$vector)
+bet = percolate(h, size, d = betweenness(h))
+clo = percolate(h, size, d = closeness(h))
+
+plot(0:size, deg, type = "l", col = 1, ylim = c(0, vcount(h)),
+     xlab = "Numero di nodi rimossi",
+     ylab = "Dimensione della componente gigante")
+lines(0:size, pr, col = 2)
+lines(0:size, bet, col = 3)
+lines(0:size, clo, col = 4)
+lines(0:size, rand, col = 5)
+lines(0:size, rep(vcount(h) / 2, size + 1), lty = 2)
+legend(x = "bottomleft",
+       legend = c("deg", "pr", "btw", "clo", "rand"), lty = 1, col = 1:5)
+```
+
+La rete resiste bene alla rimozione casuale ma è vulnerabile agli attacchi mirati: rimuovendo i nodi più centrali la componente gigante si dimezza dopo circa 10-13 rimozioni, molto prima che togliendo nodi a caso. Nel complesso le strategie più efficaci sono **pagerank** e **betweenness**, la meno efficace è **closeness**.
